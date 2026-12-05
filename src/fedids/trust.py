@@ -29,6 +29,8 @@ def _text(value, limit=MAX_TEXT):
 
 
 def _signing_input(statement):
+    # The signature covers exactly the four segments named by the protocol:
+    # subject, issuer, expiry (exp) and issuance time (iat), in that order.
     return (
         statement["sub"]
         + "|"
@@ -36,6 +38,7 @@ def _signing_input(statement):
         + "|"
         + str(statement["exp"])
         + "|"
+        + str(statement["iat"])
     ).encode("ascii")
 
 
@@ -64,14 +67,15 @@ def profile(policy=DEFAULT_POLICY):
 
 
 def statement_signature(statement, secret):
-    """Compute the authenticator over one entity statement."""
+    """Compute the authenticator over one entity statement's four segments."""
     return hmac.new(bytes(secret), _signing_input(statement), hashlib.sha256).hexdigest()
 
 
 def parse_chain(document):
-    """Read entity statements and refuse duplicate pairs."""
+    """Validate the trust-chain document and normalize its statements."""
     if not isinstance(document, dict):
         raise ValueError(ERROR)
+    # The document is allowed exactly two top-level keys.
     if set(document) != {"leaf", "chain"}:
         raise ValueError(ERROR)
     leaf = _text(document["leaf"])
@@ -83,6 +87,7 @@ def parse_chain(document):
     statements = []
     pairs = set()
     for item in chain:
+        # Every declaration carries exactly the six agreed fields.
         if not isinstance(item, dict) or set(item) != {"iss", "sub", "exp", "iat", "kid", "sig"}:
             raise ValueError(ERROR)
         iss = _text(item["iss"])
@@ -101,9 +106,18 @@ def parse_chain(document):
         if not isinstance(kid, str) or not KID_PATTERN.fullmatch(kid):
             raise ValueError(ERROR)
         signature = item["sig"]
-        if not isinstance(signature, str) or len(signature) != SIG_LEN:
+        # 64 lowercase hexadecimal characters; any uppercase letter (or other
+        # out-of-alphabet character) makes the document malformed.
+        if (
+            not isinstance(signature, str)
+            or len(signature) != SIG_LEN
+            or any(char not in HEX_CHARS for char in signature)
+        ):
             raise ValueError(ERROR)
+        # The same (issuer, subject) pair may not appear twice.
         pair = (iss, sub)
+        if pair in pairs:
+            raise ValueError(ERROR)
         pairs.add(pair)
         statements.append(
             {
@@ -127,27 +141,39 @@ def parse_chain(document):
 
 
 def resolve_order(parsed):
-    """Follow subject to issuer links from the leaf up to one anchor."""
+    """Order statements from the leaf up to the single chain-top issuer."""
     if parsed.get("state") != "parsed":
         return parsed
     by_subject = {}
     for item in parsed["statements"]:
         by_subject.setdefault(item["sub"], []).append(item)
+
     current = parsed["leaf"]
-    visited = set()
+    seen_entities = {current}
     order = []
     while True:
-        candidates = by_subject.get(current, [])
-        if len(candidates) != 1:
+        # Each hop must match exactly one declaration naming the current
+        # entity as its subject; zero or many matches both break the chain.
+        candidates = by_subject.get(current)
+        if not candidates or len(candidates) != 1:
             raise ValueError(ERROR)
         statement = candidates[0]
-        if len(order) > len(parsed["statements"]):
-            break
-        visited.add(statement["iss"])
         order.append(statement)
-        current = statement["iss"]
+        upstream = statement["iss"]
+        # Returning to an entity already walked is a cycle, not a chain.
+        if upstream in seen_entities:
+            raise ValueError(ERROR)
+        seen_entities.add(upstream)
+        current = upstream
+        # An entity with no declaration naming it as subject is the top.
         if current not in by_subject:
             break
+
+    # Every declaration in the document must have been walked exactly once;
+    # any leftover declaration makes the chain shape invalid.
+    if len(order) != len(parsed["statements"]):
+        raise ValueError(ERROR)
+
     state = dict(parsed)
     state["order"] = order
     state["anchor"] = current
@@ -158,15 +184,21 @@ def resolve_order(parsed):
 
 
 def verify_chain(ordered, keyring):
-    """Check each statement with the key the issuer named."""
+    """Verify every statement with the issuer key selected by its kid."""
     if ordered.get("state") != "ordered":
         return ordered
     for statement in ordered["order"]:
-        candidates = keyring.get(statement["iss"])
-        if not isinstance(candidates, list) or not candidates:
+        records = keyring.get(statement["iss"])
+        if not isinstance(records, list) or not records:
             raise ValueError(ERROR)
-        chosen = candidates[0]
-        if chosen is None:
+        # Pick the issuer's key whose number matches the declared kid; a
+        # missing key number is an immediate rejection.
+        chosen = None
+        for record in records:
+            if isinstance(record, dict) and record.get("kid") == statement["kid"]:
+                chosen = record
+                break
+        if chosen is None or chosen.get("secret") is None:
             raise ValueError(ERROR)
         expected = statement_signature(statement, chosen["secret"])
         if not hmac.compare_digest(expected, statement["sig"]):
@@ -179,7 +211,7 @@ def verify_chain(ordered, keyring):
 
 
 def evaluate_policy(verified, now, anchor, policy=DEFAULT_POLICY):
-    """Judge depth, freshness and anchor binding."""
+    """Apply depth, freshness and verbatim trust-anchor policy."""
     if policy not in POLICIES:
         raise ValueError(ERROR)
     if verified.get("state") != "verified":
@@ -189,9 +221,17 @@ def evaluate_policy(verified, now, anchor, policy=DEFAULT_POLICY):
     if not isinstance(anchor, str) or not ID_PATTERN.fullmatch(anchor):
         raise ValueError(ERROR)
     order = verified["order"]
+    # Chain length is the number of declarations (segments); at most four.
+    if len(order) > MAX_DEPTH:
+        raise ValueError(ERROR)
+    # Valid only while the current instant is strictly before expiry;
+    # exp == now is already expired.
     for statement in order:
-        if now > statement["exp"]:
+        if now >= statement["exp"]:
             raise ValueError(ERROR)
+    # The chain-top issuer must equal the request's trust anchor verbatim.
+    if verified.get("anchor") != anchor:
+        raise ValueError(ERROR)
     state = dict(verified)
     state["trusted"] = True
     state["depth"] = len(order)
@@ -204,7 +244,11 @@ def evaluate_policy(verified, now, anchor, policy=DEFAULT_POLICY):
 
 
 def run_trust(document, keyring, now, anchor, policy=DEFAULT_POLICY):
-    """Walk parse, order, verify, policy and decide over one trust chain."""
+    """Run parse, order, verify, policy and decide over one trust chain.
+
+    Any stage rejection stops the pipeline at that stage and returns an empty
+    lineage together with an untrusted conclusion.
+    """
     if policy not in POLICIES:
         raise ValueError(ERROR)
     try:
